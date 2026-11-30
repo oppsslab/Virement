@@ -105,7 +105,7 @@ Defined end-to-end in `mta.yaml` — 6 modules, 9 bound resources.
 |---|---|
 | `virement-service-uaa` (XSUAA) | Login/OAuth, role collections `REQUEST_APPROVE` / `ADMIN` |
 | `virement-service-db` (HANA HDI) | Persistence |
-| `virement-ias` (Identity) | SCIM user-directory lookup only (IAS department/section, §11) — X.509-bound to `virement-srv`. AMS/DCL policy-based authorization has been removed from this app (§8); this binding is not used for authorization. |
+| `virement-ias` (Identity) | SCIM user-directory lookup only (Department/Section from IAS Custom Attribute 9, §11) — X.509-bound to `virement-srv`. AMS/DCL policy-based authorization has been removed from this app (§8); this binding is not used for authorization. |
 | `virement-dms` | Attachment storage (Document Management Service, via `@cap-js/sdm`) |
 | `shared-connectivity` | Cloud Connector routing to on-prem S/4 |
 | `virement-service-destination`, `virement-service-metadata`, `shared-logs` | Destination lookups, service metadata, log aggregation |
@@ -323,7 +323,7 @@ Every entity below also carries the standard fields from the aspects it uses:
 | `submissionDate` | Date | Optional | Date submitted. |
 | `submissionTime` | Time | Read-only | Time submitted. |
 | `requestor` | String | Read-only | Requestor's email, snapshotted at submission. |
-| `departmentSection` | String(500) | Read-only | Requestor's Department/Section, read from the IAS directory at submission. |
+| `departmentSection` | String(500) | Read-only | Requestor's Department/Section, read from IAS **Custom Attribute 9** when the draft is created (see §11). |
 | `approvedBy` | String | Optional | Last approver (summary). |
 | `supplementAmount` | Decimal(15,2) | Read-only, default 0 | Total supplement amount. |
 | `returnAmount` | Decimal(15,2) | Read-only, default 0 | Total return amount. |
@@ -863,7 +863,7 @@ Errors are capped at 20 rows shown, with a rollup count beyond that, and reject 
 
 **Debugging `ZFM_FI_FMBB_UPLOAD` (or any RFC-invoked S/4 function) — set an External Breakpoint, not a normal one.** This function is called via RFC from the `CPI` destination (see §6), not from a dialog session — a plain Session Breakpoint set in your own SAPGUI logon will never trigger for it, even though the code genuinely executes (confirmed by matching the exact `ET_RETURN` message text back to the ABAP source). In the Q (QA1) S/4 backend, set an **External Breakpoint** instead — Utilities → Breakpoints → External Breakpoints in the ABAP editor/debugger, tied to user ID `PWC_RAY` — before triggering the request submission from the app.
 
-**IAS SCIM `costCenter` is frequently blank; `department` is not.** `srv/code/utils/ias-user-directory.js`'s `fetchUserDepartment` reads a user's own Department/Section from the IAS Identity Directory's SCIM Enterprise User extension (`urn:ietf:params:scim:schemas:extension:enterprise:2.0:User`) rather than from the login token — confirmed live that this app's actual JWT always carries an empty `xs.user.attributes`, regardless of the IAS Application's Self-defined Attributes config, because the SaaS approuter's XSUAA `user_token` exchange doesn't carry custom IAS profile attributes through. Within that SCIM extension, `costCenter` and `department` are sibling attributes; `costCenter` comes back empty for many employees in the IAS Admin Console while `department` is reliably populated, so this field reads `department`, not `costCenter`, despite the similar field name on `Requests.departmentSection`.
+**The requestor's Department/Section comes from IAS Custom Attribute 9.** `srv/code/utils/ias-user-directory.js`'s `fetchUserDepartment` looks the user up by e-mail in the IAS Identity Directory (SCIM API) and reads **Custom Attribute 9** (technical name `customAttribute9`, under the schema `urn:sap:cloud:scim:schemas:extension:custom:2.0:User`, where custom attributes are a list of name/value pairs). That attribute holds the real Jabatan/Section value — so if a user's Department/Section is blank or wrong, check Custom Attribute 9 for that user in the IAS Admin Console. Earlier versions read Cost Center and then the Enterprise User `department` field; both were dropped because they were blank or generic for many employees. The lookup is not taken from the login token (this app's token carries no custom attributes), needs the `IAS_SCIM_CLIENT_ID` / `IAS_SCIM_CLIENT_SECRET` environment variables (`cf set-env`), and is best-effort: on failure the field is left blank and a warning is logged (`ias-user-directory`).
 
 ### Debugging the backend (CAP service)
 
