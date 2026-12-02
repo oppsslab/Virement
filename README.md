@@ -55,7 +55,8 @@ A working reference for anyone picking up this codebase — what each part of th
 | Understand the tables, every field, and how they link | The ER diagram and field reference in [§3](#3-data-model) |
 | Debug the CAP backend (logs, breakpoints, API calls, database) | [§11 — Debugging the backend](#debugging-the-backend-cap-service) |
 | Add or adjust a submission validation | `srv/code/requests-before-create-logic.js` — one function per rule, see [§5](#5-submission--approval-lifecycle) |
-| Change who approves a Virement request, or at what amount | `srv/code/utils/virement-scenario.js` (Non-Project scenarios) and `utils/approver-routing.js` (Supplement/Return bands), see [§4](#4-approval-routing-engine) |
+| Change who approves a Virement request | `srv/code/utils/virement-scenario.js` (Non-Project scenarios) and `utils/approver-routing.js`, see [§4](#4-approval-routing-engine) |
+| Change the **amount** logic that decides the approver (the RM 30,000 / 100,000 / 500,000 bands) | `resolveReturnRole` in `utils/approver-routing.js` **and** `resolveAmountTierRole` in `utils/virement-scenario.js` — both, see [§4 — Changing the amount logic](#changing-the-amount-logic--who-approves-at-which-amount) |
 | Add a new item-list field derived from Cost Centre / GL Account / Material | `srv/code/utils/*-lookup.js` + wire into `requestitems-drafts-before-create/update-logic.js`, see [§3](#3-data-model) |
 | Fix or extend the S/4 posting (FMBB) payload | `srv/code/post-to-s4-logic.js` — `buildPayloads`/`buildHeader`, see [§6](#6-s4--earmarked-funds-integration) |
 | A button/field silently doesn't respect a condition | Check `${...}` vs `%{...}` first — see the gotcha in [§11](#11-known-gotchas--hard-won-lessons) before anything else |
@@ -82,7 +83,7 @@ Two more classifications shape almost everything downstream:
 - **Budget Type** — `Project` (`P`) or `Non-Project` (`N`). Project-budget requests are capped at **RM 5,000,000** total (Transfer-out or Supplement amount), and Project + Supplement requires a WBS element on every item.
 - **Return Category** — Return-only. `Z` (Budget Zerorise) vs `C` (Budget Return to Central Fund, cost centre `100050500`). A Project-budget Return is *always* forced to Zerorise (Central Fund doesn't apply to Project budgets); raising a Zerorise return additionally requires the `BUDGET_ZERORISE` role, restricted to the BCM team.
 
-**Transfer + Non-Project** gets the full business-rule-driven approval routing (§4); **Transfer + Project** is CAP-owned too, but deliberately simpler — a single level, Head of Transfer-out Cost Center per line, with no Level 2/3; **Return + Project** is also single-level (Head of JKEW, no amount tiering); every other combination uses the flat amount-tiered rule.
+**Transfer + Non-Project** gets the full business-rule-driven approval routing (§4); **Transfer + Project** is CAP-owned too, but deliberately simpler — Head of Transfer-out Cost Center per line, then Head of JKEW (Level 2), then CEO/CFO (Level 3) — whatever the amount; **Return + Project** is also single-level (Head of JKEW, no amount tiering); Supplement is a fixed single approver (`JKEW_BCM`); only **Return (Non-Project)** and the Non-Project Virement fallback use the amount-tiered rule (see "Changing the amount logic" in §4).
 
 ## 2. Architecture & deployment topology
 
@@ -535,7 +536,7 @@ Three files, read together: `utils/virement-scenario.js` (Transfer/Non-Project o
 | 5 | Authorized Functional Department (loose) | `HOD_FUNC` | — |
 | 6 | Fallback — relationship criteria not met | `HOD_XFER_CC` × transfer-out line (lettered) | Amount-tiered (below) |
 
-Amount tiers (scenario 6, and identically for plain Supplement/Return): `<30,000 → JKEW_PG14` · `≤100,000 → JKEW_PG19` · `≤500,000 → JKEW_PG21` · `else → HOD_JKEW`.
+Amount tiers (scenario 6, and identically for a plain Return — Supplement is a fixed role and ignores amount; see "Changing the amount logic" below): `<30,000 → JKEW_PG14` · `≤100,000 → JKEW_PG19` · `≤500,000 → JKEW_PG21` · `else → HOD_JKEW`.
 
 ### The "1A–1E" lettered mechanic
 
@@ -543,7 +544,7 @@ Whenever Level 1 is `HOD_XFER_CC`, it resolves **once per transfer-out line item
 
 ### Project Virement scenario (`classifyVirementProjectScenario`)
 
-Deliberately much simpler than the Non-Project chain above: a Project item is identified by WBS Element alone, whose Responsible Cost Center is auto-derived into the dedicated `responsibleCostCentre` field (§3 — kept separate from `costCentre`, which stays empty for a Project item since the GL-based Department/Region cascade doesn't apply to WBS-based items). There is exactly one level — `HOD_XFER_CC` (Head of Transfer-out Cost Center), resolved once per transfer-out line item against `responsibleCostCentre` via `ApproverMatrix.departmentBranch`, same lettered `1A`–`1E` mechanic as Non-Project. No Level 2/3.
+Deliberately much simpler than the Non-Project chain above: a Project item is identified by WBS Element alone, whose Responsible Cost Center is auto-derived into the dedicated `responsibleCostCentre` field (§3 — kept separate from `costCentre`, which stays empty for a Project item since the GL-based Department/Region cascade doesn't apply to WBS-based items). Level 1 is `HOD_XFER_CC` (Head of Transfer-out Cost Center), resolved once per transfer-out line item against `responsibleCostCentre` via `ApproverMatrix.departmentBranch`, same lettered `1A`–`1E` mechanic as Non-Project. It is then always followed by Level 2 `HOD_JKEW` (Head of JKEW) and Level 3 `CEO_CFO` — fixed roles, **no amount dependency**.
 
 ### Other request types (approver-routing.js)
 
@@ -551,9 +552,77 @@ Deliberately much simpler than the Non-Project chain above: a Project item is id
 - **Return, Non-Project** — single level, amount-tiered role (same 4 bands as above).
 - **Return, Project** — single level, always `HOD_JKEW` — no amount tiering.
 
-`getManagedLevels(requestType, budgetType)` returns the full universe of levels a combo could *ever* use (e.g. `["1","1A".."1E","2","3"]` for Transfer/Non-Project, `["1A".."1E"]` for Transfer/Project) so `applyApproverPlan` can wipe every stale level from an earlier classification, not just the ones the current plan happens to use — important when item edits mid-draft change which scenario applies.
+`getManagedLevels(requestType, budgetType)` returns the full universe of levels a combo could *ever* use (e.g. `["1","1A".."1E","2","3"]` for Transfer/Non-Project, `["1A".."1E","2","3"]` for Transfer/Project) so `applyApproverPlan` can wipe every stale level from an earlier classification, not just the ones the current plan happens to use — important when item edits mid-draft change which scenario applies.
 
 > Two read-only helpers built on the same plan, both used at submission (§5): `previewApprovalPlanGaps` (any level resolving to zero current approvers — hard blocks) and `resolveApprovalPlanWithApprovers` (levels with actual resolved emails — used for the same-person conflict checks).
+
+### Changing the amount logic — who approves at which amount
+
+**Short answer:** the amount bands are written in **two places** in the code. To change a threshold, change **both**:
+
+| Used by | Function | File |
+|---|---|---|
+| **Return** requests (Non-Project) | `resolveReturnRole(returnAmount)` | `srv/code/utils/approver-routing.js` |
+| **Virement** requests (Non-Project), when no specific rule fits, and for Central Fund transfers | `resolveAmountTierRole(amount)` | `srv/code/utils/virement-scenario.js` |
+
+They are meant to be identical (the README and the FSD call them "the same bands"), but nothing links them — change one and forget the other, and Return and Virement silently disagree.
+
+**The current bands** (what the code does today):
+
+| Amount (RM) | Role code | Role name |
+|---|---|---|
+| below 30,000 | `JKEW_PG14` | JKEW Officer PG14 and above |
+| 30,000 up to and including 100,000 | `JKEW_PG19` | JKEW Officer PG19 and above |
+| above 100,000 up to and including 500,000 | `JKEW_PG21` | JKEW Officer PG21 and above |
+| above 500,000 | `HOD_JKEW` | Head of JKEW |
+
+Exactly **30,000** falls in the PG19 band, not PG14. Section 9.1.3 of the FSD says "≤ RM 30,000 → PG14", which is different for that one value — decide which is correct and make the code and the FSD agree. A blank or non-numeric amount is treated as 0, so it lands in the lowest band.
+
+#### Where the amount matters — and where it does not
+
+| Request | Does the amount decide the approver? | Where |
+|---|---|---|
+| **Return**, Non-Project | **Yes** — one level, role from the bands | `resolveReturnRole` (`approver-routing.js`) |
+| **Virement**, Non-Project, "relationship criteria not met" (the last-resort rule) | **Yes** — Level 1 is the transfer-out cost-centre heads, **Level 2 comes from the bands** | `resolveAmountTierRole` (`virement-scenario.js`), last `return` of `classifyVirementNonProjectScenario` |
+| **Virement**, Non-Project, money taken out of the **Central Fund** | **Yes** — Level 1 comes from the bands | same function, the Central Fund branch near the top of `classifyVirementNonProjectScenario` |
+| Every other Virement scenario (same department, same branch, same region, functional department, different GL group) | No — the roles are fixed | `classifyVirementNonProjectScenario` |
+| **Virement**, Project | No — always cost-centre heads → Head of JKEW → CEO/CFO | `classifyVirementProjectScenario` |
+| **Supplement** | No — always `JKEW_BCM` | `resolveApprovalPlan` (`approver-routing.js`) |
+| **Return**, Project | No — always `HOD_JKEW` | `resolveApprovalPlan` |
+| **Half-Yearly** (Supplement or Return category `H`) | No — always `HOD_JKEW` | top of `resolveApprovalPlan` |
+
+**Which amount is measured.**
+- Return → the Return total. Supplement → the Supplement total. (Chosen in `resolveApprovalAmount`, `utils/apply-approver-plan.js`; the totals come from the item amounts.)
+- **Virement → the sum of every line's Transfer Out Amount.** The classifier adds this up itself from the lines (`totalTransferOutAmount` in `virement-scenario.js`); it does not use `resolveApprovalAmount`, so changing that function has no effect on Virements.
+
+#### How to make each kind of change
+
+1. **Change a threshold** (e.g. 30,000 → 50,000): edit the numbers in **both** functions. Keep the same comparison style (`<` for the first band, `<=` for the others).
+2. **Give a band to a different role:** change the role code that band returns, in both functions. The role code must exist in the `UserRoles` list (`db/data/ZDB_PPS_VIREMENT-UserRoles.csv`), and the **Approver Matrix** must have an active person for that role — otherwise submission is blocked with a "no approver" message (validation 11 in §5).
+3. **Add a band:** add another `if (amount <= …)` between the existing ones, in both functions, keeping the amounts in ascending order. It still produces one role at the same level.
+4. **Add a whole new approval level** (e.g. a fourth approver on large amounts): this is a bigger change. The plan builders in `approver-routing.js` / `virement-scenario.js`, `getManagedLevels`, and the SAP Build workflow inputs (`approvallevel1/2/3` in `utils/workflow-utils.js` and the workflow itself) all assume levels 1–3.
+5. **Measure a different amount for Virements** (e.g. the larger of transfer-in and transfer-out): change how `totalTransferOutAmount` is calculated in `classifyVirementNonProjectScenario`.
+6. **Make Supplement depend on amount:** it currently returns a fixed role in `resolveApprovalPlan`. Add a function like `resolveReturnRole` and call it there.
+
+> **Not an approver rule:** the RM 5,000,000 Project cap (`MAX_PROJECT_BUDGET_AMOUNT` in `requests-before-create-logic.js`) is a **submission check** that blocks a request. It does not change who approves.
+
+#### After you change it
+
+- **Update the documents:** the "Amount tiers" line in §4 above, and the amount-band tables in FSD sections 9.1.3 and 9.2.2.
+- **Deploy** (§12). There is no database change.
+- **Test on DEV before PRD.** There are no automated tests for the bands, so check by hand with a **Return (Non-Project)** draft and read the **Approvers** table (steps 1 and 2 of "Debugging a wrong approver" below), using amounts either side of each boundary. With the current bands:
+
+| Return amount (RM) | Expected approver |
+|---|---|
+| 29,999.99 | JKEW Officer PG14 |
+| 30,000.00 | JKEW Officer PG19 |
+| 100,000.00 | JKEW Officer PG19 |
+| 100,000.01 | JKEW Officer PG21 |
+| 500,000.00 | JKEW Officer PG21 |
+| 500,000.01 | Head of JKEW |
+
+- **Then spot-check one Virement** that falls through to the last-resort rule (its lines share no Department, Branch, Region or Functional Department) and confirm its **Level 2** follows the same bands.
+- **Already-submitted requests keep their approvers.** A change affects drafts (recomputed when an item changes) and new submissions only (see step 7 of the debugging guide).
 
 ### Debugging a wrong approver — step by step
 
